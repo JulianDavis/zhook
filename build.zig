@@ -56,6 +56,13 @@ pub fn addMinHook(b: *std.Build, mod: *std.Build.Module) void {
             "-std=c99",
             // MinHook's own headers live next to the .c files.
             "-Wno-unused-parameter",
+            // Zig builds C with UBSan in Debug/ReleaseSafe, and UBSan's handler panics with Zig's
+            // *default* handler — stderr + exit code 3, invisible inside a game. hde64 reads
+            // disp32/imm32 as `*(uint32_t *)p` at arbitrary instruction offsets (hde64.c:461 and
+            // friends), which is fine on x86 but "misaligned load" UB, so hooking any target
+            // whose first instructions carry an unaligned disp32/imm32 killed the host process.
+            // Not ours to rewrite; switch the checks off for the vendored C only.
+            "-fno-sanitize=undefined",
         },
     });
 }

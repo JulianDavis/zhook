@@ -408,6 +408,42 @@ test "StaticHook keeps its own storage" {
     try testing.expect(!B.isEnabled());
 }
 
+extern "kernel32" fn VirtualAlloc(addr: ?*anyopaque, size: usize, kind: u32, protect: u32) callconv(.winapi) ?[*]u8;
+extern "kernel32" fn VirtualFree(addr: *anyopaque, size: usize, kind: u32) callconv(.winapi) std.os.windows.BOOL;
+
+const LoadFn = fn (obj: [*]const u8) callconv(.c) usize;
+
+fn loadDetour(_: [*]const u8) callconv(.c) usize {
+    return 0xDE7002;
+}
+
+// Regression: hde64 reads disp32/imm32 as `*(uint32_t *)p` at whatever offset the instruction
+// puts them. Under Zig's default UBSan for C (Debug/ReleaseSafe) that was a "misaligned load"
+// panic → exit code 3, which silently killed a real game on its first hook of a function
+// starting `sub rsp,38h; mov rcx,[rcx+0E8h]`. build.zig now passes -fno-sanitize=undefined.
+test "hooking a prologue with an unaligned disp32 does not trip UBSan" {
+    // sub rsp,38h ; mov rax,[rcx+0E8h] ; add rsp,38h ; ret   — disp32 at offset 7.
+    const code = [_]u8{ 0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0x81, 0xE8, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x38, 0xC3 };
+    // MEM_COMMIT|MEM_RESERVE, PAGE_EXECUTE_READWRITE; page-aligned, so offset 7 is misaligned.
+    const mem = VirtualAlloc(null, 4096, 0x3000, 0x40) orelse return error.SkipZigTest;
+    defer _ = VirtualFree(mem, 0, 0x8000);
+    @memcpy(mem[0..code.len], &code);
+
+    try init();
+    defer deinit() catch {};
+
+    var obj = [_]u8{0} ** 0x100;
+    std.mem.writeInt(usize, obj[0xE8..][0..8], 0x1234, .little);
+    const target: *const LoadFn = @ptrCast(mem);
+
+    var hook: Hook(LoadFn) = .empty;
+    const original = try hook.installAt(@intFromPtr(mem), &loadDetour);
+    defer hook.remove() catch {};
+
+    try testing.expectEqual(@as(usize, 0xDE7002), target(&obj));
+    try testing.expectEqual(@as(usize, 0x1234), original(&obj)); // relocated mov still works
+}
+
 test "createAt rejects a null address" {
     var hook: Hook(AddFn) = .empty;
     try testing.expectError(Error.NotExecutable, hook.createAt(0, &addOneHundred));
